@@ -71,26 +71,43 @@ corvid: no episode matched "lattice QCD spacing in fermion determinant"
 
 ## Wire it into a seat
 
-Corvid decorates whatever engine is already configured. In a Hermes profile,
-point the context engine at the factory and let the ledger path come from the
-environment or config:
+Hermes allows one active context engine, chosen in `config.yaml`:
 
 ```yaml
-context_engine:
-  plugin: corvid
-  settings:
-    enabled: true
-    ledger_path: ~/.corvid/ledger.db
+context:
+  engine: corvid     # "compressor" switches back to the built-in
 ```
 
-The engine exposes `name == "corvid"`, delegates `update_from_response`,
-`should_compress`, `compress` and the session hooks to the inner engine, and
-adds one tool, `corvid_ask`, so the agent can ask the ledger deliberately
-rather than waiting to be fed.
+Install the plugin directory next to the profile, so the host's own loader
+finds it:
+
+```
+$HERMES_HOME/plugins/corvid/
+├── __init__.py      # puts the checkout on sys.path, calls register(ctx)
+└── plugin.yaml
+```
+
+`corvid/plugin/` in this repo is that shim, ready to symlink. Setting
+`context.engine` is the activation; no `plugins.enabled` entry is needed.
+
+Registered this way Corvid *is* the engine, so it must also own compaction: it
+builds a built-in `ContextCompressor` at the first `update_model()` (the moment
+the host hands over the resolved model) and delegates every compression call to
+it, so the seat keeps the compaction policy it had before. If no compressor can
+be built, the engine falls back to a head-and-tail compactor rather than
+letting the context grow to a provider error.
+
+The engine exposes `name == "corvid"`, adds one tool, `corvid_ask`, so the agent
+can ask the ledger deliberately rather than waiting to be fed, and logs one JSON
+line per decision to `~/.corvid/trace.jsonl` (`CORVID_TRACE` overrides the path).
 
 On the no-hit path `select_context()` returns the inner engine's value
 unchanged, so the request stays byte-identical and the provider prompt cache is
 not broken by a memory that had nothing to say.
+
+A running gateway holds the engine it loaded at startup: changing
+`context.engine` takes effect on the next `hermes gateway restart`, not in the
+session that is already up.
 
 ## Layout
 
@@ -124,6 +141,25 @@ Source: `~/.hermes/profiles/a8-obsidian/state.db`, read-only, full pass.
 The failure detector was measured separately at 4.4% of 20,000 tool rows, in
 line with the 2.9% measured directly against the transcript.
 
+### Live run (A8 seat, 2026-12-03)
+
+Loaded through Hermes's own context-engine loader (`context.engine: corvid`,
+plugin directory under `$HERMES_HOME/plugins/`), in a separate gateway process
+so the running seat was not disturbed:
+
+| what was asked | ledger answer | provider request |
+| --- | --- | --- |
+| "what does this seat's record say about greenlight-gui.service?" | episode #12599, `unit:greenlight-gui.service`, error, `unchanged` | block appended, 859 chars |
+| "what is the lattice QCD spacing in the fermion determinant?" | silence | request untouched |
+
+The positive turn answered from the episode with its provenance
+(`session api-6acc7c652b4a5f64 msg 124820 call call_rt3f9tyk`) rather than
+re-running `systemctl`. The negative turn is the one that found a bug: the
+first version injected two irrelevant episodes (score 6, artifacts
+`/run/user/1000` and `$HOME/.config/systemd/user`) because prose words alone
+admitted them. Admission now requires an artifact anchor — a shared artifact,
+or the question naming it in two words — and that question returns silence.
+
 ## What is not true yet
 
 - **The gate is not tuned.** 58.9% admission is a starting point, not a
@@ -131,9 +167,13 @@ line with the 2.9% measured directly against the transcript.
   `gate.py` (a 200-byte arguments leg that passed 74% of rows, and an empty
   alternation branch that made 94% of rows look like failures), not to hit a
   target.
-- **The engine has not run inside a live Hermes turn on this seat.** It is
-  tested against a stub inner engine and a real ledger, not yet against
-  `run_agent.py`.
+- **The engine has run for two live turns, not a week.** It was exercised once
+  as the active engine in a separate gateway process on this seat; the long
+  session that is already up still runs the compressor until the gateway
+  restarts.
+- **Anchoring is a heuristic.** A question whose artifact is named only
+  obliquely ("the thing that keeps dying") now returns silence instead of a
+  guess. That is the chosen error budget, not a solved problem.
 - **Redaction covers shapes, not values.** Twelve patterns; a secret in an
   unrecognised shape survives.
 - **Backfill cannot witness freshness.** Only 3,491 of 13,484 file episodes

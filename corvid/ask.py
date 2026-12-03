@@ -155,25 +155,38 @@ def best_artifact(row, arts, words):
 
 def score(row, arts, words, query_norm=""):
     s = 0
+    anchored = False
     keys = [f"{k}:{v}" for k, v in row["artifacts"]]
     lower_keys = " ".join(keys).lower()
     excerpt = (row["payload_excerpt"] or "").lower()
+    word_hits = 0
     for kind, key in arts:
         k = key.lower()
         base = _basename(k)
         if any(v.lower() == k for v in keys):
             s += 6
+            anchored = True
         elif k in lower_keys:
             s += 5
+            anchored = True
         elif base and base in lower_keys:
             s += 4
+            anchored = True
         elif base and base in excerpt:
             s += 2
     for w in words:
         if w in lower_keys:
             s += 3
+            word_hits += 1
         elif w in excerpt:
             s += 1
+    # An episode is evidence *about* something only when the question and the
+    # episode share an artifact, or name it in at least two words. Prose overlap
+    # alone ("line", "tools", "record") produces confident-looking false alarms,
+    # and a false alarm costs more than a miss here.
+    if word_hits >= 2:
+        anchored = True
+    row["anchored"] = anchored
     if row["outcome"] == "error":
         s += 2
     # The transcript is not evidence about the world: a payload that merely
@@ -195,7 +208,7 @@ def ask(ledger_path, query, limit=5, since_days=None, tool=None, min_score=MIN_S
     for r in rows:
         r["score"] = score(r, arts, words, qnorm)
         r["matched"] = best_artifact(r, arts, words)
-    rows = [r for r in rows if r["score"] >= min_score]
+    rows = [r for r in rows if r.get("anchored") and r["score"] >= min_score]
     rows.sort(key=lambda r: (r["score"], r["ts"]), reverse=True)
 
     picked, seen_primary = [], set()

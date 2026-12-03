@@ -19,8 +19,10 @@ loaded and unit-tested without the host present.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
+import time
 from typing import Any
 
 from . import ask as askmod
@@ -76,11 +78,76 @@ def _incoming_text(incoming_message):
     return ""
 
 
+def _default_trace_path():
+    """Where decisions are logged: next to the ledger, never inside the vault."""
+    env = os.environ.get("CORVID_TRACE")
+    if env:
+        return env
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    return os.path.join(home, ".corvid", "trace.jsonl")
+
+
+def _default_inner(model, context_length, base_dir="", api_key="", provider="", api_mode=""):
+    """A built-in ContextCompressor running the host's default compression policy.
+
+    Mirrors DEFAULT_CONFIG["compression"]: threshold 0.50, protect_last_n 20,
+    target_ratio 0.20, lean tail. Returns None if the host tree is not present.
+    """
+    try:  # pragma: no cover - host import
+        from agent.context_compressor import ContextCompressor
+    except Exception:
+        return None
+    try:  # pragma: no cover - host import
+        return ContextCompressor(
+            model=model,
+            threshold_percent=0.50,
+            protect_first_n=3,
+            protect_last_n=20,
+            summary_target_ratio=0.20,
+            base_url=base_dir,
+            api_key=api_key,
+            provider=provider,
+            api_mode=api_mode,
+            config_context_length=context_length or None,
+            tail_mode="lean",
+        )
+    except Exception:
+        return None
+
+
+def _degraded_compress(messages, protect_first_n=3, protect_last_n=6):
+    """Last-resort compaction: keep the head and the tail, elide the middle.
+
+    Only used when no inner compressor could be built. It cannot summarise,
+    but it guarantees the request still fits rather than growing to a provider
+    error -- an engine that fails to compact is worse than no engine.
+    """
+    if not isinstance(messages, list) or len(messages) <= protect_first_n + protect_last_n + 1:
+        return messages
+    sys_msgs = [m for m in messages[:1] if isinstance(m, dict) and m.get("role") == "system"]
+    rest = messages[len(sys_msgs):]
+    head = rest[:protect_first_n]
+    tail = rest[-protect_last_n:]
+    dropped = len(rest) - len(head) - len(tail)
+    note = {
+        "role": "user",
+        "content": (
+            f"[corvid: {dropped} earlier messages elided by the fallback compactor "
+            "because no summary engine was available]"
+        ),
+    }
+    return sys_msgs + head + [note] + tail
+
+
 class CorvidEngine(_Base):
     name = "corvid"
 
-    def __init__(self, inner=None, ledger_path=None, min_score=None, limit=2, enabled=True):
+    def __init__(self, inner=None, ledger_path=None, min_score=None, limit=2, enabled=True,
+                 auto_inner=True, trace_path=None):
         self.inner = inner
+        self.auto_inner = auto_inner
+        self.inner_error = None
+        self.trace_path = trace_path or _default_trace_path()
         self.ledger_path = ledger_path or os.environ.get(
             "CORVID_LEDGER", os.path.expanduser("~/.corvid/ledger.db")
         )
@@ -114,6 +181,8 @@ class CorvidEngine(_Base):
     def should_compress(self, prompt_tokens=None):
         if self.inner is not None:
             return self.inner.should_compress(prompt_tokens)
+        if self.threshold_tokens and (prompt_tokens or self.last_prompt_tokens or 0) >= self.threshold_tokens:
+            return True
         return False
 
     def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context=""):
@@ -122,7 +191,8 @@ class CorvidEngine(_Base):
                 messages, current_tokens=current_tokens, focus_topic=focus_topic,
                 force=force, memory_context=memory_context,
             )
-        return messages
+        self.compression_count += 1
+        return _degraded_compress(messages, self.protect_first_n, self.protect_last_n)
 
     def on_session_start(self, session_id, **kwargs):
         self._con = None
@@ -133,6 +203,64 @@ class CorvidEngine(_Base):
         if self.inner is not None:
             self.inner.on_session_end(session_id, messages)
         self._con = None
+
+    def on_session_reset(self):
+        if self.inner is not None:
+            self.inner.on_session_reset()
+
+    def on_turn_complete(self, messages, usage=None, **kwargs):
+        if self.inner is not None:
+            return self.inner.on_turn_complete(messages, usage=usage, **kwargs)
+
+    def should_compress_preflight(self, messages):
+        if self.inner is not None:
+            return self.inner.should_compress_preflight(messages)
+        return False
+
+    def should_defer_preflight_to_real_usage(self, rough_tokens):
+        if self.inner is not None:
+            return self.inner.should_defer_preflight_to_real_usage(rough_tokens)
+        return False
+
+    def should_compress_info(self, prompt_tokens=None):
+        if self.inner is not None:
+            return self.inner.should_compress_info(prompt_tokens)
+        return self.should_compress(prompt_tokens), None
+
+    def prune_tool_results_only(self, messages, current_tokens=None, **kwargs):
+        if self.inner is not None:
+            return self.inner.prune_tool_results_only(messages, current_tokens, **kwargs)
+        return messages, 0
+
+    def update_model(self, model, context_length, base_url="", api_key="", provider="", api_mode=""):
+        """Recompute the budget; build the built-in compressor on first use.
+
+        Registered as a plugin, Corvid *is* the active engine, so it has to hold
+        a working compaction policy of its own. The host calls this with the
+        model it resolved, which is the earliest moment a `ContextCompressor`
+        can be constructed faithfully -- so the decorator builds one here,
+        mirroring the host defaults, and delegates compression to it.
+        """
+        _Base.update_model(self, model, context_length, base_url=base_url,
+                           api_key=api_key, provider=provider, api_mode=api_mode)
+        if self.inner is None and self.auto_inner:
+            self.inner = _default_inner(model, context_length, base_url, api_key, provider, api_mode)
+            self.inner_error = None if self.inner is not None else "ContextCompressor unavailable"
+        if self.inner is not None:
+            self.inner.update_model(model, context_length, base_url=base_url,
+                                    api_key=api_key, provider=provider, api_mode=api_mode)
+            self.threshold_tokens = getattr(self.inner, "threshold_tokens", self.threshold_tokens)
+
+    def clone_for_agent(self):
+        """Each agent needs its own engine; share nothing mutable."""
+        inner = None
+        if self.inner is not None:
+            try:
+                inner = self.inner.clone_for_agent()
+            except Exception:
+                inner = copy.deepcopy(self.inner)
+        return CorvidEngine(inner=inner, ledger_path=self.ledger_path, min_score=self.min_score,
+                            limit=self.limit, enabled=self.enabled, auto_inner=self.auto_inner)
 
     # ---- the only door that matters ----------------------------------
     def select_context(self, request_messages, *, conversation_messages=None,
@@ -160,6 +288,7 @@ class CorvidEngine(_Base):
 
         if result["status"] == "silence":
             self.silent += 1
+            self._trace(text, result, False)
             return base
 
         block = self._render_block(result)
@@ -171,7 +300,38 @@ class CorvidEngine(_Base):
             msgs[0] = head
         else:
             msgs.insert(0, {"role": "system", "content": BLOCK_HEADER + block + BLOCK_FOOTER})
+        self._trace(text, result, True, block)
         return msgs
+
+    def _trace(self, text, result, injected, block=""):
+        """Append one JSON line per decision; this is how a live run is proved."""
+        if not self.trace_path:
+            return
+        try:
+            from .redact import redact
+            rec = {
+                "ts": time.time(),
+                "incoming": redact(text[:200])[0],
+                "status": result.get("status"),
+                "injected": bool(injected),
+                "hits": [
+                    {"episode": h.get("id"), "tool": h.get("tool"),
+                     "outcome": h.get("outcome"), "score": h.get("score"),
+                     "artifact": h.get("matched"), "freshness": h.get("freshness"),
+                     "provenance": f"session {h.get('session_id')} msg {h.get('msg_id')} "
+                                   f"call {h.get('call_id')}"}
+                    for h in result.get("hits", [])
+                ],
+                "block_chars": len(block),
+            }
+            parent = os.path.dirname(self.trace_path)
+            if parent and not os.path.isdir(parent):
+                os.makedirs(parent, exist_ok=True)
+            with open(self.trace_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, default=str) + "\n")
+        except Exception as exc:
+            # Never break a request over logging -- but never lose the reason either.
+            self.trace_error = f"{type(exc).__name__}: {exc}"
 
     @staticmethod
     def _render_block(result):

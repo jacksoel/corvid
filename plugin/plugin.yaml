@@ -1,0 +1,10 @@
+name: corvid
+version: 0.1.0
+description: >-
+  Episodic memory over this seat's own tool log. Recalls past episodes by
+  artifact, with provenance and a freshness verdict, before the model starts
+  over. Says nothing when the record does not cover the question.
+author: Eric Jackson
+license: MIT
+kind: context_engine
+entry: __init__.py
