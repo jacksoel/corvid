@@ -12,6 +12,12 @@ system prompt. When nothing clears the floor, it returns the inner engine's
 answer untouched -- the request stays byte-identical, which is what keeps the
 provider prompt cache intact on the common no-hit path.
 
+A turn with tool calls issues several provider requests, and every one of them
+passes through `select_context` with the same incoming user message. The
+selection is therefore memoised for the life of the turn: one ledger query, one
+block, delivered to each call in that turn, dropped by `on_turn_complete` (or a
+session boundary) so the next turn selects afresh.
+
 The adapter is written against `agent.context_engine.ContextEngine` as it
 exists on this box (2026-12-03); the import is guarded so the module can be
 loaded and unit-tested without the host present.
@@ -76,6 +82,24 @@ def _incoming_text(incoming_message):
             p.get("text", "") for p in content if isinstance(p, dict)
         )
     return ""
+
+
+def _turn_key(text, conversation_messages):
+    """Name the turn a selection belongs to.
+
+    The host clones the incoming user message for every call, so identity is
+    useless. The text is stable across the turn's calls, and the count of user
+    messages in the conversation grows exactly once per turn -- tool results
+    and assistant turns never change it, so the key holds for the whole turn
+    and differs on the next one.
+    """
+    n_users = 0
+    if isinstance(conversation_messages, list):
+        n_users = sum(
+            1 for m in conversation_messages
+            if isinstance(m, dict) and m.get("role") == "user"
+        )
+    return (text, n_users)
 
 
 def _default_trace_path():
@@ -157,7 +181,12 @@ class CorvidEngine(_Base):
         self._con = None
         self.injected = 0
         self.silent = 0
+        self.reused = 0
         self.last_error = None
+        # Per-turn memo (see module docstring). `_turn_key` is None outside a
+        # turn, so the first request of every turn selects afresh.
+        self._memo_key = None
+        self._memo = None
         if inner is not None:
             self.last_prompt_tokens = getattr(inner, "last_prompt_tokens", 0)
             self.last_completion_tokens = getattr(inner, "last_completion_tokens", 0)
@@ -196,6 +225,8 @@ class CorvidEngine(_Base):
 
     def on_session_start(self, session_id, **kwargs):
         self._con = None
+        self._memo_key = None
+        self._memo = None
         if self.inner is not None:
             self.inner.on_session_start(session_id, **kwargs)
 
@@ -203,14 +234,23 @@ class CorvidEngine(_Base):
         if self.inner is not None:
             self.inner.on_session_end(session_id, messages)
         self._con = None
+        self._memo_key = None
+        self._memo = None
 
     def on_session_reset(self):
+        self._memo_key = None
+        self._memo = None
         if self.inner is not None:
             self.inner.on_session_reset()
 
     def on_turn_complete(self, messages, usage=None, **kwargs):
-        if self.inner is not None:
-            return self.inner.on_turn_complete(messages, usage=usage, **kwargs)
+        # Turn boundary: the next request belongs to a new turn and must be
+        # allowed to select for itself.
+        self._memo_key = None
+        self._memo = None
+        inner_hook = getattr(self.inner, "on_turn_complete", None)
+        if inner_hook is not None:
+            return inner_hook(messages, usage=usage, **kwargs)
 
     def should_compress_preflight(self, messages):
         if self.inner is not None:
@@ -280,30 +320,58 @@ class CorvidEngine(_Base):
         if not os.path.exists(self.ledger_path):
             return base
 
+        msgs = list(base if base is not None else request_messages)
+
+        # Same turn, already decided: reuse the decision instead of querying
+        # the ledger again for every provider call in a tool loop.
+        key = _turn_key(text, conversation_messages)
+        if key == self._memo_key and self._memo is not None:
+            self.reused += 1
+            memo = self._memo
+            self._trace(text, memo["result"], bool(memo["block"]), memo["block"], reuse=True)
+            return self._inject(msgs, memo["block"]) if memo["block"] else base
+
         try:
             result = askmod.ask(self.ledger_path, text, limit=self.limit, min_score=self.min_score)
         except Exception as exc:  # never break a request over memory
             self.last_error = f"{type(exc).__name__}: {exc}"
+            self._memo_key = None
+            self._memo = None
             return base
 
         if result["status"] == "silence":
             self.silent += 1
+            self._memo_key = key
+            self._memo = {"result": result, "block": ""}
             self._trace(text, result, False)
             return base
 
         block = self._render_block(result)
         self.injected += 1
-        msgs = list(base if base is not None else request_messages)
+        self._memo_key = key
+        self._memo = {"result": result, "block": block}
+        self._trace(text, result, True, block)
+        return self._inject(msgs, block)
+
+    @staticmethod
+    def _strip_block(content):
+        """Drop a block this engine already appended to a system prompt."""
+        if BLOCK_HEADER in content and BLOCK_FOOTER in content:
+            start = content.index(BLOCK_HEADER)
+            end = content.index(BLOCK_FOOTER, start) + len(BLOCK_FOOTER)
+            return content[:start] + content[end:]
+        return content
+
+    def _inject(self, msgs, block):
         if msgs and msgs[0].get("role") == "system":
             head = dict(msgs[0])
-            head["content"] = (head.get("content") or "") + BLOCK_HEADER + block + BLOCK_FOOTER
+            head["content"] = self._strip_block(head.get("content") or "") + BLOCK_HEADER + block + BLOCK_FOOTER
             msgs[0] = head
         else:
             msgs.insert(0, {"role": "system", "content": BLOCK_HEADER + block + BLOCK_FOOTER})
-        self._trace(text, result, True, block)
         return msgs
 
-    def _trace(self, text, result, injected, block=""):
+    def _trace(self, text, result, injected, block="", reuse=False):
         """Append one JSON line per decision; this is how a live run is proved."""
         if not self.trace_path:
             return
@@ -324,6 +392,8 @@ class CorvidEngine(_Base):
                 ],
                 "block_chars": len(block),
             }
+            if reuse:
+                rec["reuse"] = True
             parent = os.path.dirname(self.trace_path)
             if parent and not os.path.isdir(parent):
                 os.makedirs(parent, exist_ok=True)
@@ -378,6 +448,7 @@ class CorvidEngine(_Base):
             "enabled": self.enabled,
             "injected": self.injected,
             "silent": self.silent,
+            "reused": self.reused,
             "last_error": self.last_error,
         }
         return st
