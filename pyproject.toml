@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "corvid"
+version = "0.1.0"
+description = "Episodic memory over a Hermes seat's own tool log: an artifact-keyed episode ledger with provenance, freshness-checked replay, and silence as an answer."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Eric" }]
+keywords = ["hermes", "agent", "memory", "episodic", "provenance"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX :: Linux",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+corvid = "corvid.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/eric/corvid"
+
+[tool.setuptools]
+packages = ["corvid"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
