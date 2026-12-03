@@ -6,5 +6,9 @@ description: >-
   over. Says nothing when the record does not cover the question.
 author: Eric Jackson
 license: MIT
-kind: context_engine
-entry: __init__.py
+# Context engines are loaded by plugins/context_engine and selected through
+# `context.engine:` in config.yaml, not by the general plugin manager, so `kind`
+# plays no part in activation. It exists only so generic discovery recognises the
+# directory: any value outside the loader's enum is demoted to `standalone` with a
+# WARNING on every start — which `context_engine` did.
+kind: standalone
