@@ -340,7 +340,7 @@ class CorvidEngine(_Base):
             art = h.get("matched") or (h["artifacts"][0] if h["artifacts"] else ("?", "?"))
             line = f"- {h['tool']} on {art[0]}:{art[1]} -> {h['outcome']}"
             if h.get("freshness"):
-                line += f"; freshness {h['freshness']} ({h['freshness_detail']})"
+                line += f"; source {h.get('src_path')} {h['freshness']} ({h['freshness_detail']})"
             line += f"; session {h['session_id']} msg {h['msg_id']}"
             out.append(line)
             body = (h["payload_excerpt"] or "").strip().splitlines()[:5]

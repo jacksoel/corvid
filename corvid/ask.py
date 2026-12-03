@@ -264,7 +264,7 @@ def render(result, max_lines=8):
         if others:
             out.append("    also: " + ", ".join(f"{k}:{v}" for k, v in others))
         if h.get("freshness"):
-            out.append(f"    freshness: {h['freshness']} — {h['freshness_detail']}")
+            out.append(f"    freshness of {h['src_path']}: {h['freshness']} — {h['freshness_detail']}")
         flags = []
         if h["ambiguous"]:
             flags.append("ambiguous result set in transcript")
