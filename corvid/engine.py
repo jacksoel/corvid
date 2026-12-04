@@ -49,24 +49,26 @@ except Exception:  # pragma: no cover
 BLOCK_HEADER = "\n\n<corvid-episodes note=\"recalled from this seat's own tool log; verify before relying\">"
 BLOCK_FOOTER = "</corvid-episodes>"
 
+# Host tool registries (agent_init -> tools/mcp_tool_agent._reinject_post_build_tools)
+# read `schema.get("name")` off the raw schema. A wrapped OpenAI
+# {"type": "function", "function": {...}} form reads as name "" and the tool is
+# dropped silently, so the schema is the flat {name, description, parameters}
+# shape the host's own tools use.
 TOOL_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "corvid_ask",
-        "description": (
-            "Search this seat's own episodic ledger of past tool calls by artifact "
-            "(file path, skill, systemd unit, port, package, query). Returns past "
-            "episodes with provenance and a freshness verdict. Returns silence when "
-            "the ledger does not cover the question."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "What to look up, in natural language or as a path/unit/port."},
-                "limit": {"type": "integer", "description": "Max episodes (default 3)."},
-            },
-            "required": ["query"],
+    "name": "corvid_ask",
+    "description": (
+        "Search this seat's own episodic ledger of past tool calls by artifact "
+        "(file path, skill, systemd unit, port, package, query). Returns past "
+        "episodes with provenance and a freshness verdict. Returns silence when "
+        "the ledger does not cover the question."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "What to look up, in natural language or as a path/unit/port."},
+            "limit": {"type": "integer", "description": "Max episodes (default 3)."},
         },
+        "required": ["query"],
     },
 }
 
