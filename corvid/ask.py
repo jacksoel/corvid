@@ -32,6 +32,12 @@ STOP = {
 
 MIN_SCORE = 3
 
+# Each pass gets its own window, and the windows are arguments rather than
+# literals in the SQL. Pass A sees only artifact matches, which are rare and
+# specific; pass B keeps the width the single-pass query used to have.
+ARTIFACT_WINDOW = 200
+WORD_WINDOW = 400
+
 
 def _words(q):
     return [
@@ -76,44 +82,55 @@ def freshness(ep):
     return "unchanged", f"{path} unchanged since the call"
 
 
-def _candidates(con, arts, words, since_days=None, tool=None):
-    clauses, params = [], []
-    for kind, key in arts:
-        clauses.append("a.key LIKE ?")
-        params.append(f"%{key}%")
-        base = _basename(key)
-        if base and base != key:
-            clauses.append("a.key LIKE ?")
-            params.append(f"%{base}%")
-        params.append(f"%{key}%")
-        clauses.append("e.payload_excerpt LIKE ?")
-    for w in words[:8]:
-        clauses.append("e.payload_excerpt LIKE ?")
-        params.append(f"%{w}%")
-    if not clauses:
-        return []
+_EP_COLS = """e.id, e.session_id, e.source, e.msg_id, e.call_id, e.ts,
+              e.tool, e.outcome, e.rule, e.payload_excerpt, e.exit_code,
+              e.src_path, e.src_mtime, e.mtime_at_ingest, e.mtime_verifiable,
+              e.redactions, e.ambiguous, e.payload_bytes"""
 
-    where = "(" + " OR ".join(clauses) + ")"
+
+def _like(text):
+    """Escape LIKE metacharacters so an artifact key matches itself."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _anchor_clauses(arts, collapse=False):
+    """Clauses matching the artifact key itself, anchored at a path boundary.
+
+    `.obsidian/app.json` is why the match cannot be a bare substring: a
+    question about `app.js` matched it, and admission returned config files
+    for a question about a viewer. The key must equal the artifact or end at
+    `/` + artifact.
+    """
+    seen, clauses, params = set(), [], []
+    for _kind, key in arts:
+        k = key.rstrip("/")
+        if not k:
+            continue
+        if collapse:
+            k = _basename(k)
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        esc = _like(k)
+        clauses.append("(a.key = ? OR a.key LIKE ? ESCAPE '\\')")
+        params.extend([esc, "%/" + esc])
+    return clauses, params
+
+
+def _filters(since_days=None, tool=None):
+    sql, params = "", []
     if since_days:
-        where += " AND e.ts >= ?"
+        sql += " AND e.ts >= ?"
         params.append(time.time() - since_days * 86400)
     if tool:
-        where += " AND e.tool = ?"
+        sql += " AND e.tool = ?"
         params.append(tool)
+    return sql, params
 
-    sql = f"""SELECT DISTINCT e.id, e.session_id, e.source, e.msg_id, e.call_id, e.ts,
-                     e.tool, e.outcome, e.rule, e.payload_excerpt, e.exit_code,
-                     e.src_path, e.src_mtime, e.mtime_at_ingest, e.mtime_verifiable,
-                     e.redactions, e.ambiguous, e.payload_bytes
-              FROM episodes e
-              LEFT JOIN episode_artifacts a ON a.episode_id = e.id
-              WHERE {where}
-              ORDER BY e.ts DESC
-              LIMIT 400"""
-    rows = [dict(r) for r in con.execute(sql, params)]
+
+def _attach(con, rows):
     if not rows:
-        return []
-
+        return rows
     ids = [r["id"] for r in rows]
     q = ",".join("?" * len(ids))
     per = {}
@@ -124,6 +141,79 @@ def _candidates(con, arts, words, since_days=None, tool=None):
         per.setdefault(a["episode_id"], []).append((a["kind"], a["key"]))
     for r in rows:
         r["artifacts"] = per.get(r["id"], [])
+    return rows
+
+
+def _artifact_window(con, clauses, params, fsql, fparams, window):
+    return [dict(r) for r in con.execute(
+        f"""SELECT DISTINCT {_EP_COLS}
+              FROM episodes e
+              LEFT JOIN episode_artifacts a ON a.episode_id = e.id
+              WHERE ({" OR ".join(clauses)}){fsql}
+              ORDER BY e.ts DESC
+              LIMIT ?""",
+        params + fparams + [window],
+    )]
+
+
+def _artifact_pass(con, arts, since_days=None, tool=None, window=ARTIFACT_WINDOW):
+    """Pass A: the episodes that carry the artifact the question names.
+
+    An artifact match is evidence on its own, so this pass has its own window
+    and never competes for slots with recent sessions that merely share a word
+    with the question. That competition is what buried the EWCHEC work: the
+    plan note and the viewer sat under 400 newer episodes containing "build".
+    """
+    clauses, params = _anchor_clauses(arts)
+    if not clauses:
+        return []
+    fsql, fparams = _filters(since_days, tool)
+    rows = _artifact_window(con, clauses, params, fsql, fparams, window)
+    if rows:
+        return _attach(con, rows)
+    # The ledger may hold the file under a shorter key than the question named
+    # (a bare `app.js` for a `$HOME/.../app.js`); try the basenames once before
+    # falling through to the word pass.
+    clauses, params = _anchor_clauses(arts, collapse=True)
+    if not clauses:
+        return []
+    return _attach(con, _artifact_window(con, clauses, params, fsql, fparams, window))
+
+
+def _word_pass(con, words, since_days=None, tool=None, window=WORD_WINDOW):
+    """Pass B: the word search, for questions that name no artifact we hold.
+
+    Ordered by how much of the question a row actually carries, then recency.
+    `ORDER BY ts DESC` alone let the newest sessions take all 400 slots, so the
+    episode that shared four words with the question never entered the window.
+    """
+    ws = words[:8]
+    if not ws:
+        return []
+    hits = " + ".join(["CASE WHEN e.payload_excerpt LIKE ? THEN 1 ELSE 0 END"] * len(ws))
+    fsql, fparams = _filters(since_days, tool)
+    sql = f"""SELECT {_EP_COLS}, ({hits}) AS word_hits
+              FROM episodes e
+              WHERE ({" OR ".join(["e.payload_excerpt LIKE ?"] * len(ws))}){fsql}
+              ORDER BY word_hits DESC, e.ts DESC
+              LIMIT ?"""
+    params = [f"%{w}%" for w in ws] * 2 + fparams + [window]
+    rows = [dict(r) for r in con.execute(sql, params)]
+    for r in rows:
+        r.pop("word_hits", None)
+    return _attach(con, rows)
+
+
+def _candidates(con, arts, words, since_days=None, tool=None,
+                artifact_window=ARTIFACT_WINDOW, word_window=WORD_WINDOW):
+    """Admission candidates: artifact-strict first, the word search as fallback.
+
+    Pass B runs only when pass A finds nothing -- either the question names no
+    artifact, or the ledger holds none of the ones it names.
+    """
+    rows = _artifact_pass(con, arts, since_days, tool, artifact_window) if arts else []
+    if not rows:
+        rows = _word_pass(con, words, since_days, tool, word_window)
     return rows
 
 
@@ -197,11 +287,12 @@ def score(row, arts, words, query_norm=""):
     return s
 
 
-def ask(ledger_path, query, limit=5, since_days=None, tool=None, min_score=MIN_SCORE):
+def ask(ledger_path, query, limit=5, since_days=None, tool=None, min_score=MIN_SCORE,
+        artifact_window=ARTIFACT_WINDOW, word_window=WORD_WINDOW):
     con = ledger.connect(ledger_path, readonly=True)
     arts = artifact.from_text(query)
     words = _words(query)
-    rows = _candidates(con, arts, words, since_days, tool)
+    rows = _candidates(con, arts, words, since_days, tool, artifact_window, word_window)
     total = con.execute("SELECT COUNT(*) c FROM episodes").fetchone()["c"]
 
     qnorm = re.sub(r"\s+", " ", query.strip().lower())
