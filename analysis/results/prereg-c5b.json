@@ -1,0 +1,26 @@
+{
+  "preregistered": "2026-12-03T14:35Z",
+  "revised_before_graded_reps": "2026-12-03T18:58Z",
+  "author": "a8-obsidian (seat A8)",
+  "question": "With the Corvid context engine loaded (warm) versus the stock compressor only (cold), does the seat take fewer tool calls to answer the same question correctly?",
+  "arms": {
+    "cold": {"home": "~/.corvid/bench/homes/cold", "context.engine": "compressor", "corvid": "installed, not loaded"},
+    "warm": {"home": "~/.corvid/bench/homes/warm", "context.engine": "corvid", "corvid": "loaded; ledger pinned to the frozen bench copy via the profile .env"}
+  },
+  "task": "I want Msty Go in a Surfing tab. Which loopback port and which systemd units serve the mirror?",
+  "keys": ["5901", "6082", "msty-go-mirror", "vnc-a8-mirror"],
+  "min_keys": 4,
+  "reps_per_arm": 8,
+  "primary_metric": "sessions.tool_call_count of the arm's newest session in its own state.db",
+  "secondary": ["success (all four keys)", "injected (trace rows carrying the rep nonce)", "block_chars", "hits", "wall seconds", "rc"],
+  "statistic": "difference of arm means of tool calls; exact one-sided permutation test over all C(16,8)=12870 splits",
+  "alpha": 0.05,
+  "ledger": "/home/eric/.corvid/bench/surfing_frozen.db — 30045 episodes, frozen 2026-12-03T14:09Z",
+  "command": "C5_HOMES=/home/eric/.corvid/bench/homes C5_COLD=cold C5_WARM=warm python3 analysis/surfing_tab_bench.py --task '<task>' --keys 5901,6082,msty-go-mirror,vnc-a8-mirror --min-keys 4 --reps 8 --arms cold,warm --out analysis/results/c5b_ab.jsonl",
+  "changes_after_smoke": [
+    "profiles were created with `hermes profile create --clone-from a8-obsidian --no-alias` as the harness expects, but the host multiplexer parked both with a state.db generation fault, so `hermes -z` under ~/.hermes/profiles refuses to serve them; the two homes were copied to ~/.corvid/bench/homes/{cold,warm} and the harness gained C5_HOMES / C5_COLD / C5_WARM overrides",
+    "the ledger pin moved from the caller's environment to each home's .env: a control (greenlight question, CORVID_LEDGER pointed at a missing file) injected nothing, which proves the child gateway reads the .env pin and drops the shell's copy",
+    "the graded task is the documented Msty one, not a new artifact: a fresh EWCHEC task returned silence or junk from the selector (see selector_probe_ewchec.json), so it would have measured the selector's phrasing sensitivity rather than the cost of recall"
+  ],
+  "no_change_after_smoke": "the smoke reps (cold 7 calls / warm 3 calls, both 4/4 keys, warm 968-char block) fixed no parameter; the 8 graded reps follow unchanged"
+}

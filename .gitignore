@@ -14,3 +14,8 @@ venv/
 htmlcov/
 .DS_Store
 .corvid/
+
+# Bench runs that aborted before serving a rep: fault records, not results.
+analysis/results/c5b_smoke.jsonl
+analysis/results/c5b_rerun_prefix.jsonl
+

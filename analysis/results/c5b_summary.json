@@ -1,0 +1,43 @@
+{
+ "cold": [
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  12
+ ],
+ "warm": [
+  3,
+  3,
+  3,
+  4,
+  5,
+  5,
+  5,
+  7
+ ],
+ "mean_cold": 7.625,
+ "mean_warm": 4.375,
+ "diff": 3.25,
+ "median_cold": 7.5,
+ "median_warm": 4.5,
+ "splits": 12870,
+ "p_one_sided": 0.0061,
+ "U": 55.5,
+ "z": 2.47,
+ "success": "16/16",
+ "injected_warm": 8,
+ "injected_cold": 0,
+ "seconds_mean_cold": 10.5,
+ "seconds_mean_warm": 5.6,
+ "block_chars": [
+  968
+ ],
+ "hits": [
+  6,
+  8
+ ]
+}
