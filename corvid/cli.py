@@ -141,6 +141,8 @@ def cmd_stats(a):
 def cmd_doctor(a):
     ok = True
     led = a.ledger
+    src = os.path.expanduser(a.src or default_source())
+    canon = ingestmod.canonical_source(src)
     print(f"corvid {__version__}  python {sys.version.split()[0]}")
     print(f"ledger   {led}  {'present' if os.path.exists(led) else 'MISSING'}")
     if not os.path.exists(led):
@@ -151,7 +153,6 @@ def cmd_doctor(a):
         print(f"schema   {ver} (expected {ledger.SCHEMA_VERSION})")
         ok &= str(ver) == str(ledger.SCHEMA_VERSION)
         s = ledger.stats(con)
-        con2 = led
         nred = con.execute("SELECT COALESCE(SUM(redactions),0) c FROM episodes").fetchone()["c"]
         namb = con.execute("SELECT COALESCE(SUM(ambiguous),0) c FROM episodes").fetchone()["c"]
         nver = con.execute("SELECT COALESCE(SUM(mtime_verifiable),0) c FROM episodes").fetchone()["c"]
@@ -161,20 +162,36 @@ def cmd_doctor(a):
         print(f"redacted {nred} secret-shaped strings; {namb} ambiguous result sets")
         print(f"mtime    {nver}/{nfile} file episodes predate their call (attributable); "
               "the rest replay as 'changed'")
-        src = ledger.get_meta(con, "source_db")
         print(f"source   {src}")
-        if src and not os.path.exists(src):
+        if not os.path.exists(src):
             print("         WARNING: source transcript no longer exists")
             ok = False
-        lw = ledger.get_meta(con, "high_water_id")
-        print(f"water    message id {lw} ingested at {s['last_ingest'] or '-'}")
+        # Watermark for the store being checked: its own per-source key, or a
+        # legacy global mark only if that mark's source_db is this same store.
+        lw = ledger.get_meta(con, f"high_water_id:{canon}")
+        li = ledger.get_meta(con, f"last_ingest:{canon}")
+        if lw is None:
+            legacy_src = ledger.get_meta(con, "source_db")
+            if legacy_src and ingestmod.canonical_source(legacy_src) == canon:
+                lw = ledger.get_meta(con, "high_water_id")
+                li = s["last_ingest"]
+        if lw is None:
+            print(f"water    none for this store; run `corvid ingest --src {src}`")
+        else:
+            print(f"water    message id {lw} ingested at {_fmt_ts(float(li)) if li else '-'}")
+        known = sorted(
+            r["key"].split(":", 1)[1]
+            for r in con.execute("SELECT key FROM meta WHERE key LIKE 'high_water_id:%'")
+        )
+        if len(known) > 1:
+            print("stores   " + ", ".join(
+                f"{p}@{ledger.get_meta(con, 'high_water_id:' + p)}" for p in known))
         last = s["last_ts"] or 0
         if last and time.time() - last > 7 * 86400:
             print(f"         NOTE: newest episode is {(time.time()-last)/86400:.1f} days old; "
                   "run `corvid ingest` to advance")
     finally:
         con.close()
-    src = os.path.expanduser(a.src or default_source())
     exists = os.path.exists(src)
     print(f"today    source {src} {'readable' if exists else 'MISSING'}")
     ok &= exists

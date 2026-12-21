@@ -38,6 +38,34 @@ def clean(payload):
     return text.strip()[:EXCERPT_CHARS], n
 
 
+def canonical_source(src_db):
+    """Stable identity for one transcript store (resolves ~ and symlinks).
+
+    One ledger can be shared by several Hermes profiles, and each profile's
+    state.db has its own message-id sequence, so the high-water mark is kept
+    per source under meta `high_water_id:<canonical path>`.
+    """
+    return os.path.realpath(os.path.expanduser(src_db))
+
+
+def read_high_water(lcon, src_db):
+    """High-water message id for this source, migrating older ledgers.
+
+    Ledgers written before per-source marks held one global `high_water_id`
+    plus the `source_db` that owned it. That value is honoured only for that
+    store; every other store starts at 0, and a rescan is idempotent because
+    ekey is session_id:msg_id.
+    """
+    canon = canonical_source(src_db)
+    v = ledger.get_meta(lcon, f"high_water_id:{canon}")
+    if v is not None:
+        return int(v or 0)
+    legacy_src = ledger.get_meta(lcon, "source_db")
+    if legacy_src and canonical_source(legacy_src) == canon:
+        return int(ledger.get_meta(lcon, "high_water_id", "0") or 0)
+    return 0
+
+
 def load_sessions(scon, since_id):
     q = """SELECT s.id, s.source FROM sessions s
            WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.id > ?)
@@ -45,10 +73,16 @@ def load_sessions(scon, since_id):
     return scon.execute(q, (since_id,)).fetchall()
 
 
-def ingest(src_db, ledger_path, since_id=0, limit_sessions=None, verbose=True,
+def ingest(src_db, ledger_path, since_id=None, limit_sessions=None, verbose=True,
            record_skips=False):
+    """Ingest one transcript store into the ledger.
+
+    since_id=None (the default) resumes from this source's own high-water
+    mark; since_id=0 rescans the whole store from message 1; a positive value
+    starts at that message id (or just below it with record_skips).
+    """
     lcon = ledger.connect(ledger_path)
-    hw = int(ledger.get_meta(lcon, "high_water_id", "0") or 0)
+    hw = read_high_water(lcon, src_db)
     if since_id is not None:
         hw = max(0, since_id - 1) if record_skips else since_id
     scon = sqlite3.connect(f"file:{os.path.abspath(src_db)}?mode=ro", uri=True, timeout=60)
@@ -177,9 +211,16 @@ def ingest(src_db, ledger_path, since_id=0, limit_sessions=None, verbose=True,
         if verbose and n_sessions % 100 == 0:
             print(f"  {n_sessions} sessions, {n_ep} episodes", file=sys.stderr)
 
+    canon = canonical_source(src_db)
+    now = ledger.now()
+    ledger.set_meta(lcon, f"high_water_id:{canon}", max_id)
+    ledger.set_meta(lcon, f"last_ingest:{canon}", now)
+    # Legacy single-source keys: kept as "the last store ingested" so a reader
+    # that predates per-source marks still sees a coherent source/water pair.
+    # New code never watermark-reads them once a per-source key exists.
     ledger.set_meta(lcon, "high_water_id", max_id)
-    ledger.set_meta(lcon, "last_ingest_at", ledger.now())
-    ledger.set_meta(lcon, "source_db", os.path.abspath(src_db))
+    ledger.set_meta(lcon, "last_ingest_at", now)
+    ledger.set_meta(lcon, "source_db", canon)
     lcon.commit()
 
     out = {

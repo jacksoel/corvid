@@ -19,14 +19,14 @@ CREATE TABLE messages (
 """
 
 
-def make_transcript(path, rows):
+def make_transcript(path, rows, session="s1"):
     con = sqlite3.connect(path)
     con.executescript(SCHEMA)
-    con.executemany("INSERT INTO sessions(id, source) VALUES (?,?)", [("s1", "api_server")])
+    con.executemany("INSERT INTO sessions(id, source) VALUES (?,?)", [(session, "api_server")])
     con.executemany(
         "INSERT INTO messages(id, session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp)"
         " VALUES (?,?,?,?,?,?,?,?)",
-        rows,
+        [(r[0], session, r[2], r[3], r[4], r[5], r[6], r[7]) for r in rows],
     )
     con.commit()
     con.close()
@@ -146,6 +146,62 @@ class EndToEnd(unittest.TestCase):
         before = os.stat(self.src).st_mtime
         ingest.ingest(self.src, self.led, verbose=False)
         self.assertEqual(before, os.stat(self.src).st_mtime)
+
+    def _other_store(self):
+        other = os.path.join(self.tmp, "other.db")
+        now = time.time()
+        make_transcript(other, [
+            call(1, "terminal", {"command": "echo from the other store"}, now - 10),
+            result(2, '{"output": "from the other store", "exit_code": 0}', now - 9),
+        ], session="s2")
+        return other
+
+    def test_water_mark_is_per_source(self):
+        # Two Hermes profiles share one ledger. Each store has its own message
+        # id sequence, so a high mark from one store must not skip the other.
+        ingest.ingest(self.src, self.led, verbose=False)  # ids 1..4
+        other = self._other_store()                       # ids 1..2, both below 4
+        out = ingest.ingest(other, self.led, verbose=False)
+        self.assertEqual(out["sessions_scanned"], 1)
+        self.assertEqual(out["episodes"], 1)
+        # and the first store still increments from its own mark
+        again = ingest.ingest(self.src, self.led, verbose=False)
+        self.assertEqual(again["sessions_scanned"], 0)
+
+    def test_legacy_global_water_mark_is_honoured_only_for_its_source(self):
+        ingest.ingest(self.src, self.led, verbose=False)
+        con = ledger.connect(self.led)
+        con.execute("DELETE FROM meta WHERE key LIKE 'high_water_id:%' OR key LIKE 'last_ingest:%'")
+        con.commit()
+        con.close()
+        # legacy pair names self.src, so its mark still applies there
+        same = ingest.ingest(self.src, self.led, verbose=False)
+        self.assertEqual(same["sessions_scanned"], 0)
+        # drop the per-source keys again to re-create the legacy-only ledger
+        con = ledger.connect(self.led)
+        con.execute("DELETE FROM meta WHERE key LIKE 'high_water_id:%' OR key LIKE 'last_ingest:%'")
+        con.commit()
+        con.close()
+        other = self._other_store()
+        out = ingest.ingest(other, self.led, verbose=False)
+        self.assertEqual(out["sessions_scanned"], 1)  # foreign legacy mark ignored
+        self.assertEqual(out["episodes"], 1)
+
+    def test_doctor_reports_the_water_mark_of_the_store_it_is_asked_about(self):
+        import contextlib
+        import io
+        from corvid import cli
+        ingest.ingest(self.src, self.led, verbose=False)
+        other = self._other_store()
+        ingest.ingest(other, self.led, verbose=False)
+        for src, expected in ((self.src, "message id 4 "), (other, "message id 2 ")):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli.main(["--ledger", self.led, "doctor", "--src", src])
+            out = buf.getvalue()
+            self.assertEqual(rc, 0, out)
+            self.assertIn(expected, out)
+            self.assertIn("stores   ", out)
 
 
 if __name__ == "__main__":
