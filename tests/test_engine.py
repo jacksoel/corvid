@@ -41,7 +41,8 @@ class EngineDecorator(unittest.TestCase):
         ])
         ingest.ingest(src, self.led, verbose=False)
         self.inner = Inner()
-        self.eng = engine.CorvidEngine(inner=self.inner, ledger_path=self.led)
+        self.eng = engine.CorvidEngine(inner=self.inner, ledger_path=self.led,
+                                       trace_path=os.path.join(self.tmp, "trace.jsonl"))
 
     def test_name_is_corvid(self):
         self.assertEqual(self.eng.name, "corvid")
@@ -64,7 +65,8 @@ class EngineDecorator(unittest.TestCase):
         self.assertEqual(self.inner.calls, 1)
 
     def test_no_ledger_no_injection(self):
-        eng = engine.CorvidEngine(inner=self.inner, ledger_path=os.path.join(self.tmp, "nope.db"))
+        eng = engine.CorvidEngine(inner=self.inner, ledger_path=os.path.join(self.tmp, "nope.db"),
+                                  trace_path=os.path.join(self.tmp, "trace.jsonl"))
         out = eng.select_context([dict(m) for m in REQ],
                                  incoming_message={"role": "user", "content": REQ[1]["content"]})
         self.assertIsNone(out)
