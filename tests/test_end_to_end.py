@@ -115,6 +115,15 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(first["episodes"], 2)
         self.assertEqual(second["episodes"], 0)
 
+    def test_full_rescan_ignores_the_high_water_mark(self):
+        # --full passes since_id=0; it must rescan from message 1 even when the
+        # ledger already holds a high water mark (a shared ledger ingesting a
+        # second store depends on this).
+        ingest.ingest(self.src, self.led, verbose=False)
+        full = ingest.ingest(self.src, self.led, verbose=False, since_id=0)
+        self.assertGreater(full["sessions_scanned"], 0)
+        self.assertEqual(full["episodes"], 0)
+
     def test_incremental_skips_old_rows(self):
         ingest.ingest(self.src, self.led, verbose=False)
         now = time.time()

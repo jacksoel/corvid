@@ -49,7 +49,7 @@ def ingest(src_db, ledger_path, since_id=0, limit_sessions=None, verbose=True,
            record_skips=False):
     lcon = ledger.connect(ledger_path)
     hw = int(ledger.get_meta(lcon, "high_water_id", "0") or 0)
-    if since_id:
+    if since_id is not None:
         hw = max(0, since_id - 1) if record_skips else since_id
     scon = sqlite3.connect(f"file:{os.path.abspath(src_db)}?mode=ro", uri=True, timeout=60)
     scon.row_factory = sqlite3.Row
