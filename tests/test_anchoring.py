@@ -132,6 +132,17 @@ class CandidateWindow(unittest.TestCase):
         finally:
             con.close()
 
+    def test_two_word_query_reaches_past_the_recency_fallback(self):
+        # The plan note is the oldest row and carries only two question words,
+        # the same coverage as every one of the 450 newer noise rows. The wide
+        # tier must still reach it instead of letting recency fill the window.
+        res = ask.ask(self.led, "build plan", limit=3)
+        self.assertEqual(res["status"], "hits")
+        keys = [h["matched"][1] for h in res["hits"]]
+        self.assertTrue(
+            [k for k in keys if k.endswith("EWCHEC Hutto Plan Extrusion Build.md")], keys
+        )
+
     def test_word_pass_ranks_by_coverage_not_recency(self):
         con = ledger.connect(self.led, readonly=True)
         try:

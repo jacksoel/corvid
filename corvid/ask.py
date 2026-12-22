@@ -34,9 +34,12 @@ MIN_SCORE = 3
 
 # Each pass gets its own window, and the windows are arguments rather than
 # literals in the SQL. Pass A sees only artifact matches, which are rare and
-# specific; pass B keeps the width the single-pass query used to have.
+# specific. Pass B has a wide tier keyed on rows carrying at least two distinct
+# question words (WORD_WINDOW), and a recency fallback for one-word rows
+# (WORD_FALLBACK, the width the single window used to have).
 ARTIFACT_WINDOW = 200
-WORD_WINDOW = 400
+WORD_WINDOW = 2000
+WORD_FALLBACK = 400
 
 
 def _words(q):
@@ -180,25 +183,37 @@ def _artifact_pass(con, arts, since_days=None, tool=None, window=ARTIFACT_WINDOW
     return _attach(con, _artifact_window(con, clauses, params, fsql, fparams, window))
 
 
-def _word_pass(con, words, since_days=None, tool=None, window=WORD_WINDOW):
+def _word_pass(con, words, since_days=None, tool=None, window=WORD_WINDOW,
+               fallback=WORD_FALLBACK):
     """Pass B: the word search, for questions that name no artifact we hold.
 
-    Ordered by how much of the question a row actually carries, then recency.
-    `ORDER BY ts DESC` alone let the newest sessions take all 400 slots, so the
-    episode that shared four words with the question never entered the window.
+    Two tiers. The wide tier keeps rows carrying at least two distinct question
+    words, ordered by coverage then recency, so an older episode that shares
+    two words cannot be crowded out by newer rows carrying the same words. The
+    fallback tier keeps the previous recency window for rows that carry only
+    one question word.
     """
     ws = words[:8]
     if not ws:
         return []
     hits = " + ".join(["CASE WHEN e.payload_excerpt LIKE ? THEN 1 ELSE 0 END"] * len(ws))
+    match = "(" + " OR ".join(["e.payload_excerpt LIKE ?"] * len(ws)) + ")"
     fsql, fparams = _filters(since_days, tool)
+    ph = [f"%{w}%" for w in ws]
     sql = f"""SELECT {_EP_COLS}, ({hits}) AS word_hits
               FROM episodes e
-              WHERE ({" OR ".join(["e.payload_excerpt LIKE ?"] * len(ws))}){fsql}
+              WHERE {match} AND ({hits}) >= 2{fsql}
               ORDER BY word_hits DESC, e.ts DESC
               LIMIT ?"""
-    params = [f"%{w}%" for w in ws] * 2 + fparams + [window]
-    rows = [dict(r) for r in con.execute(sql, params)]
+    rows = [dict(r) for r in con.execute(sql, ph * 3 + fparams + [window])]
+    remaining = min(fallback, window - len(rows))
+    if remaining > 0:
+        sql = f"""SELECT {_EP_COLS}, ({hits}) AS word_hits
+                  FROM episodes e
+                  WHERE {match} AND ({hits}) < 2{fsql}
+                  ORDER BY e.ts DESC
+                  LIMIT ?"""
+        rows += [dict(r) for r in con.execute(sql, ph * 3 + fparams + [remaining])]
     for r in rows:
         r.pop("word_hits", None)
     return _attach(con, rows)
