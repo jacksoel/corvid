@@ -154,5 +154,95 @@ class CandidateWindow(unittest.TestCase):
         self.assertIn("plan", rows[0]["payload_excerpt"])
 
 
+PREAMBLE = (
+    "<conversation_context>Answer reminder questions in chat first. Explain the "
+    "original purpose and what remains unconfirmed. A question or progress update "
+    "alone never authorizes cancellation.</conversation_context>"
+)
+
+
+class ConversationPreamble(unittest.TestCase):
+    """Rakazo wraps every turn in a <conversation_context> reminder preamble.
+
+    `_words()` tokenized the whole incoming message and `_word_pass` used only
+    words[:8], so the preamble's boilerplate filled all eight slots and the real
+    question words never reached the query: the bare smart-display question said
+    silence while the wrapped one returned three unrelated preamble-word hits.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        src = os.path.join(self.tmp, "state.db")
+        self.led = os.path.join(self.tmp, "ledger.db")
+        now = time.time()
+        rows, mid = [], 1
+
+        def add(tool, args, payload, ts):
+            nonlocal mid
+            rows.append(call(mid, tool, args, ts))
+            rows.append(result(mid + 1, payload, ts + 0.5))
+            mid += 2
+
+        # the real episode: smart display render orientation
+        add("read_file", {"path": os.path.join(self.tmp, "smart-display-render-orientation.md")},
+            '{"output": "smart display render orientation decided: landscape, '
+            'rotation locked at boot"}', now - 500)
+        # the unrelated preamble-word episodes the old wrapped query returned
+        add("web_search", {"query": "local on-premise AI document search question answering"},
+            '{"output": "answer reminder questions in chat first; explain original '
+            'purpose; law firm document search"}', now - 400)
+        add("skill_manage", {"name": "percipio-catalogue-mining"},
+            '{"output": "patch error: answer reminder questions chat first explain '
+            'original purpose"}', now - 300)
+
+        make_transcript(src, rows)
+        ingest.ingest(src, self.led, verbose=False)
+
+    def _q(self):
+        return "What did we decide about the smart display render orientation?"
+
+    def test_wrapped_query_selects_the_same_episodes_as_bare(self):
+        bare = ask.ask(self.led, self._q(), limit=5)
+        wrapped = ask.ask(self.led, f"{PREAMBLE}\n\n{self._q()}", limit=5)
+        self.assertEqual(bare["status"], "hits")
+        pick = lambda r: [(h["id"], h["score"], h["matched"], h["anchored"])
+                          for h in r["hits"]]
+        self.assertEqual(pick(wrapped), pick(bare))
+        self.assertEqual(wrapped["status"], bare["status"])
+        # and the hit is the smart-display episode, not a preamble-word episode
+        self.assertIn("smart display", wrapped["hits"][0]["payload_excerpt"])
+        for h in wrapped["hits"]:
+            self.assertNotIn("reminder", h["payload_excerpt"])
+
+    def test_wrapped_silence_question_stays_silence(self):
+        # a question the ledger does not cover: wrapped must not be answered
+        # with preamble-word hits either.
+        bare = ask.ask(self.led, "what is the tailscale address of this seat?", limit=5)
+        wrapped = ask.ask(
+            self.led,
+            f"{PREAMBLE}\n\nwhat is the tailscale address of this seat?",
+            limit=5,
+        )
+        self.assertEqual(bare["status"], "silence")
+        self.assertEqual(wrapped["status"], "silence")
+        self.assertEqual(wrapped["hits"], [])
+
+    def test_unclosed_preamble_and_duplicates_are_dropped(self):
+        q = f"{PREAMBLE}\n\nsmart display render orientation smart display"
+        self.assertEqual(
+            ask._words(q), ["smart", "display", "render", "orientation"]
+        )
+        # an opening tag with no closing tag strips through the end of the string
+        self.assertEqual(
+            ask._words("smart display<conversation_context>Answer reminder questions"),
+            ["smart", "display"],
+        )
+        self.assertEqual(
+            ask._words("<conversation_context>Answer reminder questions in chat "
+                       "first. Explain the original purpose</conversation_context>"),
+            [],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

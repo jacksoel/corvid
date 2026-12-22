@@ -42,12 +42,33 @@ WORD_WINDOW = 2000
 WORD_FALLBACK = 400
 
 
+_PREAMBLE_BLOCK = re.compile(
+    r"<conversation_context>.*?</conversation_context>", re.IGNORECASE | re.DOTALL
+)
+_PREAMBLE_OPEN = re.compile(r"<conversation_context>.*\Z", re.IGNORECASE | re.DOTALL)
+
+
+def _strip_preamble(q):
+    """Drop Rakazo <conversation_context> reminder blocks before tokenizing.
+
+    A Rakazo turn arrives wrapped in that reminder preamble, and its boilerplate
+    ("conversation_context", "answer", "reminder", "questions", ...) used to fill
+    all eight word-pass slots so the real question words never reached the query
+    and the ask answered with unrelated episodes. An unclosed opening tag strips
+    through the end of the string.
+    """
+    return _PREAMBLE_OPEN.sub(" ", _PREAMBLE_BLOCK.sub(" ", q))
+
+
 def _words(q):
-    return [
-        w.lower()
-        for w in re.findall(r"[A-Za-z0-9_.-]{3,}", q)
-        if w.lower() not in STOP
-    ]
+    seen, words = set(), []
+    for w in re.findall(r"[A-Za-z0-9_.-]{3,}", _strip_preamble(q)):
+        wl = w.lower()
+        if wl in STOP or wl in seen:
+            continue
+        seen.add(wl)
+        words.append(wl)
+    return words
 
 
 def _basename(key):
