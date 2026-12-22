@@ -42,8 +42,13 @@ import subprocess
 import sys
 import time
 
-PROFILES = os.path.expanduser("~/.hermes/profiles")
-ARMS = {"cold": "c5cold", "warm": "c5warm"}
+# C5_HOMES / C5_COLD / C5_WARM contract (analysis/README.md), defaulting to the
+# original ~/.hermes/profiles + c5cold/c5warm layout.
+PROFILES = os.path.expanduser(os.environ.get("C5_HOMES", "~/.hermes/profiles"))
+ARMS = {
+    "cold": os.environ.get("C5_COLD", "c5cold"),
+    "warm": os.environ.get("C5_WARM", "c5warm"),
+}
 BIN = "cadcraft"
 TRACE = os.path.expanduser("~/.corvid/trace.jsonl")
 
