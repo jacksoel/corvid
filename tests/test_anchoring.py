@@ -154,6 +154,77 @@ class CandidateWindow(unittest.TestCase):
         self.assertIn("plan", rows[0]["payload_excerpt"])
 
 
+class ArtifactHistoryWindow(unittest.TestCase):
+    """The artifact pass must reach evidence older than the newest 200 rows.
+
+    A heavily touched artifact (a bin script, a vault root) accumulates
+    thousands of episodes. A recency LIMIT of 200 on the artifact pass fills
+    the window with newer rows that merely carry the same artifact key, so
+    older evidence is never scored at all.
+    """
+
+    HISTORY_NOISE = 250
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.script = os.path.join(self.tmp, "bin", "surfing_mcp.py")
+        os.makedirs(os.path.dirname(self.script), exist_ok=True)
+        with open(self.script, "w") as fh:
+            fh.write("#!/usr/bin/env python3\n")
+
+        now = time.time()
+        rows, mid = [], 1
+
+        def add(tool, args, payload, ts):
+            nonlocal mid
+            rows.append(call(mid, tool, args, ts))
+            rows.append(result(mid + 1, payload, ts + 0.5))
+            mid += 2
+
+        # the evidence: the oldest episode of this artifact
+        add("read_file", {"path": self.script},
+            '{"content": "patch diff: SURF_SHOT park images on disk; '
+            '12k print cap would blow up"}', now - 20000)
+        # then more than 200 newer episodes carrying the same artifact, none
+        # with the words that identify the patch (a state-changing tool so the
+        # gate records every row, as it did for the real artifact's history)
+        for i in range(self.HISTORY_NOISE):
+            add("patch", {"path": self.script, "old_string": f"row {i}"},
+                '{"success": true, "diff": "generic row %d; ordinary output"}' % i,
+                now - 10000 + i * 10)
+
+        src = os.path.join(self.tmp, "state.db")
+        self.led = os.path.join(self.tmp, "ledger.db")
+        make_transcript(src, rows)
+        ingest.ingest(src, self.led, verbose=False)
+
+        con = ledger.connect(self.led, readonly=True)
+        try:
+            self.old_id = con.execute(
+                "SELECT id FROM episodes WHERE payload_excerpt LIKE '%SURF_SHOT%'"
+            ).fetchone()["id"]
+        finally:
+            con.close()
+
+    def _q(self):
+        return ("What patch diff added SURF_SHOT image parking to "
+                f"{self.script}, and why park images on disk?")
+
+    def test_default_window_reaches_the_oldest_episode(self):
+        res = ask.ask(self.led, self._q(), limit=5)
+        self.assertEqual(res["status"], "hits")
+        self.assertEqual(res["hits"][0]["id"], self.old_id)
+        self.assertIn("SURF_SHOT", res["hits"][0]["payload_excerpt"])
+        self.assertEqual(res["hits"][0]["matched"], ("file", artifact.norm_path(self.script)))
+
+    def test_the_old_200_cap_would_miss_that_episode(self):
+        # non-vacuous control: with the old window the newest 200 rows fill the
+        # pass and the evidence row is unreachable
+        old = ask.ask(self.led, self._q(), limit=5, artifact_window=200)
+        self.assertNotIn(self.old_id, [h["id"] for h in old["hits"]])
+        self.assertGreaterEqual(ask.ARTIFACT_WINDOW, self.HISTORY_NOISE + 1)
+
+
 PREAMBLE = (
     "<conversation_context>Answer reminder questions in chat first. Explain the "
     "original purpose and what remains unconfirmed. A question or progress update "

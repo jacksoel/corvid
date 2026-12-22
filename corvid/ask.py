@@ -34,10 +34,18 @@ MIN_SCORE = 3
 
 # Each pass gets its own window, and the windows are arguments rather than
 # literals in the SQL. Pass A sees only artifact matches, which are rare and
-# specific. Pass B has a wide tier keyed on rows carrying at least two distinct
-# question words (WORD_WINDOW), and a recency fallback for one-word rows
-# (WORD_FALLBACK, the width the single window used to have).
-ARTIFACT_WINDOW = 200
+# specific, and is a candidate window rather than a result window: ask() scores
+# and ranks every row the pass returns. The window must therefore cover the
+# artifact's whole history, or ORDER BY e.ts DESC LIMIT would let the newest
+# rows of a heavily used artifact (e.g. a bin script with 1163 episodes) crowd
+# out older evidence before it is ever scored. At 5000 the heaviest artifact in
+# the 63k-episode ledger fits with 4x headroom; every row the pass returns is
+# anchored by its key clause, so widening adds no unanchored rows and the
+# MIN_SCORE admission floor still applies. Pass B has a wide tier keyed on rows
+# carrying at least two distinct question words (WORD_WINDOW), and a recency
+# fallback for one-word rows (WORD_FALLBACK, the width the single window used
+# to have).
+ARTIFACT_WINDOW = 5000
 WORD_WINDOW = 2000
 WORD_FALLBACK = 400
 
@@ -211,6 +219,10 @@ def _artifact_pass(con, arts, since_days=None, tool=None, window=ARTIFACT_WINDOW
     and never competes for slots with recent sessions that merely share a word
     with the question. That competition is what buried the EWCHEC work: the
     plan note and the viewer sat under 400 newer episodes containing "build".
+    The window is wide enough to span the artifact's whole history, because the
+    ranking happens on the returned candidates in ask(): a narrow recency
+    LIMIT here would hide older evidence about a frequently touched artifact
+    before score() ever saw it.
     """
     clauses, params = _anchor_clauses(arts)
     if not clauses:
