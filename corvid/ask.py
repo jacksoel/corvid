@@ -42,22 +42,46 @@ WORD_WINDOW = 2000
 WORD_FALLBACK = 400
 
 
-_PREAMBLE_BLOCK = re.compile(
-    r"<conversation_context>.*?</conversation_context>", re.IGNORECASE | re.DOTALL
+# The harness wraps a Rakazo turn in tagged blocks: <conversation_context>
+# (reminder preamble) and <current_time> (date/time boilerplate), then appends a
+# plain-text "Current turn data from Rakazo (JSON)" section. None of it is the
+# user's question, and all of it is dense with words/artifacts ("current",
+# "time", "user", "memory.md", ports from timestamps) that used to win slots and
+# anchors away from the question itself.
+_PREAMBLE_TAGS = ("conversation_context", "current_time")
+_PREAMBLE_STRIPPERS = tuple(
+    (
+        re.compile(rf"<{tag}>.*?</{tag}>", re.IGNORECASE | re.DOTALL),
+        re.compile(rf"<{tag}>.*\Z", re.IGNORECASE | re.DOTALL),
+    )
+    for tag in _PREAMBLE_TAGS
 )
-_PREAMBLE_OPEN = re.compile(r"<conversation_context>.*\Z", re.IGNORECASE | re.DOTALL)
+_TURN_DATA = re.compile(
+    r"Current\s+turn\s+data\s+from\s+Rakazo\s*\(JSON\)", re.IGNORECASE
+)
 
 
 def _strip_preamble(q):
-    """Drop Rakazo <conversation_context> reminder blocks before tokenizing.
+    """Drop the Rakazo turn envelope, leaving only the user's own words.
 
-    A Rakazo turn arrives wrapped in that reminder preamble, and its boilerplate
-    ("conversation_context", "answer", "reminder", "questions", ...) used to fill
-    all eight word-pass slots so the real question words never reached the query
-    and the ask answered with unrelated episodes. An unclosed opening tag strips
-    through the end of the string.
+    Removes every <conversation_context> and <current_time> block (each
+    case-insensitive, DOTALL; an unclosed opening tag strips through the end of
+    the string), then cuts the trailing "Current turn data from Rakazo (JSON)"
+    section and everything after it.
+
+    A Rakazo turn arrives wrapped in that boilerplate, and its vocabulary used to
+    fill all eight word-pass slots (and inject wrapper paths such as
+    `/conversation_context`, `/current_time`, `MEMORY.md` as artifacts) so the
+    real question never reached the query and the ask answered with unrelated
+    episodes. Bare questions pass through unchanged.
     """
-    return _PREAMBLE_OPEN.sub(" ", _PREAMBLE_BLOCK.sub(" ", q))
+    q = q or ""
+    for block, unclosed in _PREAMBLE_STRIPPERS:
+        q = unclosed.sub(" ", block.sub(" ", q))
+    cut = _TURN_DATA.search(q)
+    if cut:
+        q = q[:cut.start()]
+    return q
 
 
 def _words(q):
@@ -326,12 +350,16 @@ def score(row, arts, words, query_norm=""):
 def ask(ledger_path, query, limit=5, since_days=None, tool=None, min_score=MIN_SCORE,
         artifact_window=ARTIFACT_WINDOW, word_window=WORD_WINDOW):
     con = ledger.connect(ledger_path, readonly=True)
-    arts = artifact.from_text(query)
-    words = _words(query)
+    # Everything below reads the question itself, never the Rakazo envelope:
+    # the wrapper's paths ("/current_time", "MEMORY.md") are not artifacts the
+    # question names, and its verbatim text is not the user's echo.
+    question = _strip_preamble(query)
+    arts = artifact.from_text(question)
+    words = _words(question)
     rows = _candidates(con, arts, words, since_days, tool, artifact_window, word_window)
     total = con.execute("SELECT COUNT(*) c FROM episodes").fetchone()["c"]
 
-    qnorm = re.sub(r"\s+", " ", query.strip().lower())
+    qnorm = re.sub(r"\s+", " ", question.strip().lower())
     for r in rows:
         r["score"] = score(r, arts, words, qnorm)
         r["matched"] = best_artifact(r, arts, words)
