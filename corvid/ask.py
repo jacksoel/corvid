@@ -249,7 +249,18 @@ def _word_pass(con, words, since_days=None, tool=None, window=WORD_WINDOW,
     two words cannot be crowded out by newer rows carrying the same words. The
     fallback tier keeps the previous recency window for rows that carry only
     one question word.
+
+    Uses the FTS5 word index when the ledger has one (token-boundary matching);
+    an older ledger copy without the table falls back to substring LIKE.
     """
+    if ledger.has_fts(con):
+        return _word_pass_fts(con, words, since_days, tool, window, fallback)
+    return _word_pass_like(con, words, since_days, tool, window, fallback)
+
+
+def _word_pass_like(con, words, since_days=None, tool=None, window=WORD_WINDOW,
+                    fallback=WORD_FALLBACK):
+    """Legacy substring path, kept for ledgers with no FTS5 index."""
     ws = words[:8]
     if not ws:
         return []
@@ -271,6 +282,63 @@ def _word_pass(con, words, since_days=None, tool=None, window=WORD_WINDOW,
                   ORDER BY e.ts DESC
                   LIMIT ?"""
         rows += [dict(r) for r in con.execute(sql, ph * 3 + fparams + [remaining])]
+    for r in rows:
+        r.pop("word_hits", None)
+    return _attach(con, rows)
+
+
+def _fts_phrase(word):
+    """FTS5 phrase for one question word, split the way unicode61 tokenizes.
+
+    `app.js` becomes "app js" (two adjacent tokens), `corvid-refresh` becomes
+    "corvid refresh"; a bare `app` stays a one-token phrase and therefore
+    matches the token app, never the token application.
+    """
+    toks = re.findall(r"[A-Za-z0-9]+", (word or "").lower())
+    if not toks:
+        return None
+    return '"' + " ".join(toks) + '"'
+
+
+def _word_pass_fts(con, words, since_days=None, tool=None, window=WORD_WINDOW,
+                   fallback=WORD_FALLBACK):
+    """Word pass over the FTS5 index with the same two-tier semantics."""
+    ws = words[:8]
+    phrases = [p for p in (_fts_phrase(w) for w in ws) if p]
+    if not phrases:
+        return []
+    fsql, fparams = _filters(since_days, tool)
+    union = "\nUNION ALL\n".join(
+        "SELECT rowid AS id, 1 AS h FROM episode_fts WHERE episode_fts MATCH ?"
+        for _ in phrases
+    )
+    # Materialize coverage once; both tiers read it instead of re-running the
+    # FTS queries (a common token like "status" matches ~25k episodes).
+    con.execute("DROP TABLE IF EXISTS temp._corvid_word_hits")
+    con.execute(
+        "CREATE TEMP TABLE _corvid_word_hits (id INTEGER PRIMARY KEY, h INTEGER)"
+    )
+    try:
+        con.execute(
+            f"INSERT INTO _corvid_word_hits(id, h) "
+            f"SELECT id, SUM(h) FROM (\n{union}\n) GROUP BY id",
+            phrases,
+        )
+        base = f"""SELECT {_EP_COLS}, w.h AS word_hits
+FROM _corvid_word_hits w JOIN episodes e ON e.id = w.id
+WHERE 1=1{fsql}"""
+        sql = f"""{base} AND w.h >= 2
+ORDER BY w.h DESC, e.ts DESC
+LIMIT ?"""
+        rows = [dict(r) for r in con.execute(sql, fparams + [window])]
+        remaining = min(fallback, window - len(rows))
+        if remaining > 0:
+            sql = f"""{base} AND w.h < 2
+ORDER BY e.ts DESC
+LIMIT ?"""
+            rows += [dict(r) for r in con.execute(sql, fparams + [remaining])]
+    finally:
+        con.execute("DROP TABLE IF EXISTS temp._corvid_word_hits")
     for r in rows:
         r.pop("word_hits", None)
     return _attach(con, rows)

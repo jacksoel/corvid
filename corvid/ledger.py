@@ -14,6 +14,34 @@ import time
 
 SCHEMA_VERSION = 1
 
+# FTS5 word index over episodes.payload_excerpt. External-content so the text
+# is not duplicated; triggers keep it in sync on ingest. This schema is
+# additive and is only applied to brand-new ledgers in connect() or by
+# rebuild_fts() -- an existing ledger without the table keeps using the LIKE
+# fallback in ask._word_pass until it is migrated. unicode61 tokenizes on word
+# boundaries, so a query word matches whole tokens rather than substrings.
+FTS_TOKENIZER = "unicode61"
+FTS_DDL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS episode_fts USING fts5(
+    payload_excerpt,
+    content='episodes',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS episode_fts_ai AFTER INSERT ON episodes BEGIN
+    INSERT INTO episode_fts(rowid, payload_excerpt) VALUES (new.id, new.payload_excerpt);
+END;
+CREATE TRIGGER IF NOT EXISTS episode_fts_ad AFTER DELETE ON episodes BEGIN
+    INSERT INTO episode_fts(episode_fts, rowid, payload_excerpt)
+    VALUES ('delete', old.id, old.payload_excerpt);
+END;
+CREATE TRIGGER IF NOT EXISTS episode_fts_au AFTER UPDATE OF payload_excerpt ON episodes BEGIN
+    INSERT INTO episode_fts(episode_fts, rowid, payload_excerpt)
+    VALUES ('delete', old.id, old.payload_excerpt);
+    INSERT INTO episode_fts(rowid, payload_excerpt) VALUES (new.id, new.payload_excerpt);
+END;
+"""
+
 DDL = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 
@@ -62,6 +90,17 @@ CREATE TABLE IF NOT EXISTS artifacts (
 """
 
 
+def _has_table(con, name):
+    return con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone() is not None
+
+
+def has_fts(con):
+    """True when the FTS5 word index exists in this ledger."""
+    return _has_table(con, "episode_fts")
+
+
 def connect(path, readonly=False):
     if readonly:
         uri = f"file:{os.path.abspath(path)}?mode=ro"
@@ -69,7 +108,16 @@ def connect(path, readonly=False):
     else:
         os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
         con = sqlite3.connect(path, timeout=30)
+        fresh = not _has_table(con, "episodes")
         con.executescript(DDL)
+        if fresh:
+            # New ledgers get the word index from the start; existing ledgers
+            # are left untouched (LIKE fallback) until rebuild_fts() migrates
+            # them after its backup.
+            con.executescript(FTS_DDL)
+            con.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('fts5_schema', '1')"
+            )
         con.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
             (str(SCHEMA_VERSION),),
@@ -77,6 +125,71 @@ def connect(path, readonly=False):
         con.commit()
     con.row_factory = sqlite3.Row
     return con
+
+
+def backup_ledger(path, tag="before-fts5"):
+    """Consistent copy of the ledger via SQLite's backup API; returns its path."""
+    path = os.path.abspath(os.path.expanduser(path))
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = f"{path}.bak-{tag}-{stamp}"
+    n = 1
+    while os.path.exists(dest):
+        dest = f"{path}.bak-{tag}-{stamp}-{n}"
+        n += 1
+    src = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+    dst = sqlite3.connect(dest)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return dest
+
+
+def fts_index_bytes(con):
+    """Bytes occupied by the FTS5 table and its shadow tables."""
+    try:
+        row = con.execute(
+            "SELECT COALESCE(SUM(pgsize), 0) s FROM dbstat WHERE name LIKE 'episode_fts%'"
+        ).fetchone()
+    except sqlite3.DatabaseError:
+        return None
+    return row[0] if row is not None else None
+
+
+def rebuild_fts(path, backup=True):
+    """Create/repopulate the FTS5 word index. Idempotent.
+
+    Backs the ledger up first (unless backup=False), then creates the virtual
+    table and triggers if absent and rebuilds the index from episodes. Episode
+    rows are never modified or deleted. Returns a summary dict.
+    """
+    path = os.path.abspath(os.path.expanduser(path))
+    t0 = time.time()
+    backup_path = None
+    if os.path.exists(path) and os.path.getsize(path) > 0 and backup:
+        backup_path = backup_ledger(path)
+    con = connect(path)
+    try:
+        con.executescript(FTS_DDL)
+        con.execute("INSERT INTO episode_fts(episode_fts) VALUES('rebuild')")
+        episodes = con.execute("SELECT COUNT(*) c FROM episodes").fetchone()["c"]
+        rows = con.execute("SELECT COUNT(*) c FROM episode_fts_docsize").fetchone()["c"]
+        set_meta(con, "fts5_schema", "1")
+        set_meta(con, "fts5_built_at", now())
+        con.commit()
+        index_bytes = fts_index_bytes(con)
+        con.execute("INSERT INTO episode_fts(episode_fts) VALUES('integrity-check')")
+    finally:
+        con.close()
+    return {
+        "ledger": path,
+        "backup": backup_path,
+        "episodes": episodes,
+        "rows": rows,
+        "index_bytes": index_bytes,
+        "ms": (time.time() - t0) * 1000.0,
+    }
 
 
 def get_meta(con, key, default=None):

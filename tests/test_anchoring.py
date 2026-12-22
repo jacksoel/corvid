@@ -10,6 +10,7 @@ all of them.
 
 import json
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -444,6 +445,199 @@ class ConversationPreamble(unittest.TestCase):
                        '{"durableMemory":"MEMORY.md Tuesday current_time"}'),
             ["gateway", "restarted"],
         )
+
+
+def _drop_fts(path):
+    """Turn a ledger into a pre-FTS5 copy: no table, no triggers."""
+    con = sqlite3.connect(path)
+    for trig in ("episode_fts_ai", "episode_fts_ad", "episode_fts_au"):
+        con.execute(f"DROP TRIGGER IF EXISTS {trig}")
+    con.execute("DROP TABLE IF EXISTS episode_fts")
+    con.commit()
+    con.close()
+
+
+def _fts_table_exists(path):
+    con = sqlite3.connect(path)
+    try:
+        return con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='episode_fts'"
+        ).fetchone() is not None
+    finally:
+        con.close()
+
+
+def _episode_snapshot(path):
+    con = sqlite3.connect(path)
+    try:
+        return con.execute(
+            "SELECT id, ekey, payload_excerpt FROM episodes ORDER BY id"
+        ).fetchall()
+    finally:
+        con.close()
+
+
+class WordPassFts5(unittest.TestCase):
+    """The word pass uses an FTS5 token-boundary index, with LIKE fallback."""
+
+    CONTROL_QUERIES = (
+        "What did we decide about the smart display render orientation?",
+        "How did we set up the Obsidian vault bridge for Rakazo?",
+        "What is the status of the corvid-refresh timer?",
+        "Hutto footprint width metres",
+        "What is the tailscale address of this seat?",
+    )
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        src = os.path.join(self.tmp, "state.db")
+        self.led = os.path.join(self.tmp, "ledger.db")
+        now = time.time()
+        rows, mid = [], 1
+
+        def add(name, tool, args, payload, ts):
+            nonlocal mid
+            rows.append(call(mid, tool, args, ts))
+            rows.append(result(mid + 1, payload, ts + 0.5))
+            mid += 2
+
+        # token "app" (and a standalone "config")
+        add("app.md", "write_file", {"path": os.path.join(self.tmp, "app-note.md")},
+            '{"output": "app launched with config"}', now - 500)
+        # only the substring "application", never the token "app"
+        add("application.md", "write_file",
+            {"path": os.path.join(self.tmp, "application-note.md")},
+            '{"output": "application configuration only"}', now - 400)
+        add("bridge.md", "write_file",
+            {"path": os.path.join(self.tmp, "obsidian-bridge.md")},
+            '{"output": "Set up the Obsidian vault bridge for Rakazo: '
+            '127.0.0.1:27123"}', now - 300)
+        add("timer.md", "terminal",
+            {"command": "systemctl --user status corvid-refresh.timer"},
+            '{"output": "corvid-refresh.timer status active running", "exit_code": 0}',
+            now - 200)
+        add("misc.md", "write_file", {"path": os.path.join(self.tmp, "misc.md")},
+            '{"output": "unrelated episode about widgets"}', now - 100)
+
+        make_transcript(src, rows)
+        ingest.ingest(src, self.led, verbose=False)
+        con = ledger.connect(self.led, readonly=True)
+        try:
+            self.app_id = con.execute(
+                "SELECT id FROM episodes WHERE payload_excerpt LIKE '%app launched%'"
+            ).fetchone()["id"]
+            self.application_id = con.execute(
+                "SELECT id FROM episodes WHERE payload_excerpt LIKE '%application%'"
+            ).fetchone()["id"]
+        finally:
+            con.close()
+
+    def test_substring_does_not_match_across_token_boundaries(self):
+        con = ledger.connect(self.led, readonly=True)
+        try:
+            fts_ids = [r["id"] for r in ask._word_pass(con, ["app"])]
+        finally:
+            con.close()
+        # token "app" is selected; "application" is not
+        self.assertIn(self.app_id, fts_ids)
+        self.assertNotIn(self.application_id, fts_ids)
+        self.assertTrue(_fts_table_exists(self.led))
+        # the legacy LIKE fallback still selects the substring, proving the
+        # assertion is about token-boundary matching and not a fixture typo
+        _drop_fts(self.led)
+        con = ledger.connect(self.led, readonly=True)
+        try:
+            self.assertFalse(ledger.has_fts(con))
+            like_ids = [r["id"] for r in ask._word_pass(con, ["app"])]
+        finally:
+            con.close()
+        self.assertIn(self.application_id, like_ids)
+        self.assertIn(self.app_id, like_ids)
+
+    def test_fts_path_yields_same_hits_as_like_for_controls(self):
+        def pick(r):
+            return [(h["id"], h["score"], h["matched"], h["anchored"])
+                    for h in r["hits"]]
+
+        self.assertTrue(_fts_table_exists(self.led))
+        fts = {}
+        for q in self.CONTROL_QUERIES:
+            r = ask.ask(self.led, q, limit=5)
+            fts[q] = (r["status"], pick(r))
+        self.assertEqual(fts[self.CONTROL_QUERIES[1]][0], "hits")
+        self.assertEqual(fts[self.CONTROL_QUERIES[2]][0], "hits")
+        self.assertEqual(fts[self.CONTROL_QUERIES[3]][0], "silence")
+        self.assertEqual(fts[self.CONTROL_QUERIES[4]][0], "silence")
+        self.assertTrue(fts[self.CONTROL_QUERIES[1]][1][0][2][1].endswith("obsidian-bridge.md"))
+
+        _drop_fts(self.led)
+        self.assertFalse(_fts_table_exists(self.led))
+        for q in self.CONTROL_QUERIES:
+            r = ask.ask(self.led, q, limit=5)
+            self.assertEqual((r["status"], pick(r)), fts[q], q)
+
+    def test_rebuild_fts_is_idempotent_and_backs_up(self):
+        _drop_fts(self.led)
+        snap_before = _episode_snapshot(self.led)
+        like_hits = ask.ask(self.led, self.CONTROL_QUERIES[1], limit=5)
+
+        out1 = ledger.rebuild_fts(self.led)
+        self.assertTrue(out1["backup"])
+        self.assertIn(".bak-before-fts5-", out1["backup"])
+        self.assertTrue(os.path.exists(out1["backup"]))
+        # the backup is a full pre-migration copy
+        bcon = sqlite3.connect(out1["backup"])
+        try:
+            self.assertEqual(
+                bcon.execute("SELECT COUNT(*) FROM episodes").fetchone()[0],
+                len(snap_before),
+            )
+            self.assertIsNone(bcon.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='episode_fts'"
+            ).fetchone())
+        finally:
+            bcon.close()
+        self.assertEqual(out1["episodes"], len(snap_before))
+        self.assertEqual(out1["rows"], len(snap_before))
+
+        con = ledger.connect(self.led, readonly=True)
+        try:
+            self.assertTrue(ledger.has_fts(con))
+        finally:
+            con.close()
+        raw = sqlite3.connect(self.led)
+        try:
+            raw.execute("INSERT INTO episode_fts(episode_fts) VALUES('integrity-check')")
+        finally:
+            raw.close()
+        after_hits = ask.ask(self.led, self.CONTROL_QUERIES[1], limit=5)
+        pick = lambda r: [(h["id"], h["score"], h["matched"], h["anchored"])
+                          for h in r["hits"]]
+        self.assertEqual(pick(after_hits), pick(like_hits))
+        self.assertEqual(_episode_snapshot(self.led), snap_before)
+
+        out2 = ledger.rebuild_fts(self.led, backup=False)
+        self.assertIsNone(out2["backup"])
+        self.assertEqual(out2["rows"], out1["rows"])
+        self.assertEqual(out2["episodes"], out1["episodes"])
+        self.assertEqual(out2["index_bytes"], out1["index_bytes"])
+        self.assertEqual(_episode_snapshot(self.led), snap_before)
+        again = ask.ask(self.led, self.CONTROL_QUERIES[1], limit=5)
+        self.assertEqual(pick(again), pick(after_hits))
+
+        # ingest after migration keeps the index current through the triggers
+        src2 = os.path.join(self.tmp, "state2.db")
+        make_transcript(src2, [
+            call(1, "write_file", {"path": os.path.join(self.tmp, "zebra.md")}, time.time()),
+            result(2, '{"output": "zebra quartz unique payload"}', time.time()),
+        ], session="s2")
+        ingest.ingest(src2, self.led, verbose=False)
+        con = ledger.connect(self.led, readonly=True)
+        try:
+            ids = [r["id"] for r in ask._word_pass(con, ["zebra"])]
+        finally:
+            con.close()
+        self.assertTrue(ids)
 
 
 if __name__ == "__main__":

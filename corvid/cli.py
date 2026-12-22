@@ -138,6 +138,22 @@ def cmd_stats(a):
     return 0
 
 
+def cmd_rebuild_fts(a):
+    if not os.path.exists(a.ledger):
+        print(f"corvid: no ledger at {a.ledger}", file=sys.stderr)
+        return 2
+    out = ledger.rebuild_fts(a.ledger, backup=not a.no_backup)
+    if a.json:
+        print(json.dumps(out, indent=2))
+        return 0
+    print(f"ledger    {out['ledger']}")
+    print(f"backup    {out['backup'] or '-'}")
+    print(f"episodes  {out['episodes']} indexed, {out['rows']} fts rows")
+    print(f"index     {out['index_bytes']} bytes")
+    print(f"time      {out['ms']:.0f} ms")
+    return 0
+
+
 def cmd_doctor(a):
     ok = True
     led = a.ledger
@@ -152,6 +168,14 @@ def cmd_doctor(a):
         ver = ledger.get_meta(con, "schema_version")
         print(f"schema   {ver} (expected {ledger.SCHEMA_VERSION})")
         ok &= str(ver) == str(ledger.SCHEMA_VERSION)
+        if ledger.has_fts(con):
+            try:
+                nf = con.execute("SELECT COUNT(*) c FROM episode_fts_docsize").fetchone()["c"]
+            except Exception:
+                nf = "?"
+            print(f"fts      present ({nf} rows indexed, tokenizer {ledger.FTS_TOKENIZER})")
+        else:
+            print("fts      absent (word pass uses LIKE fallback; run `corvid rebuild-fts`)")
         s = ledger.stats(con)
         nred = con.execute("SELECT COALESCE(SUM(redactions),0) c FROM episodes").fetchone()["c"]
         namb = con.execute("SELECT COALESCE(SUM(ambiguous),0) c FROM episodes").fetchone()["c"]
@@ -238,6 +262,11 @@ def main(argv=None):
     pt = sub.add_parser("stats", help="ledger totals")
     pt.add_argument("--json", action="store_true")
     pt.set_defaults(func=cmd_stats)
+
+    pf = sub.add_parser("rebuild-fts", help="build/rebuild the FTS5 word index (backs up first)")
+    pf.add_argument("--no-backup", action="store_true", help="skip the pre-migration backup")
+    pf.add_argument("--json", action="store_true")
+    pf.set_defaults(func=cmd_rebuild_fts)
 
     pd = sub.add_parser("doctor", help="is this install healthy and current")
     pd.add_argument("--src", default=None)
