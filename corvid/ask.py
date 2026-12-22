@@ -107,6 +107,18 @@ def _basename(key):
     return key.rstrip("/").rsplit("/", 1)[-1]
 
 
+def _age(seconds):
+    """Compact human age for a changed file ('45s', '12m 30s', '3h 05m', '2d 04h')."""
+    s = abs(int(round(seconds)))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m {s % 60:02d}s"
+    if s < 86400:
+        return f"{s // 3600}h {(s % 3600) // 60:02d}m"
+    return f"{s // 86400}d {(s % 86400) // 3600:02d}h"
+
+
 def freshness(ep):
     """(verdict, detail) for a file episode, or (None, None).
 
@@ -128,12 +140,18 @@ def freshness(ep):
         cur = os.stat(real).st_mtime
     except OSError as exc:
         return "missing", str(exc)
+    # Age of the change, measured from the episode's own timestamp to the file
+    # mtime this check already read -- no second stat, no clock read.
+    age = cur - ep.get("ts", cur)
     if abs(cur - stored) >= 1.0:
-        return "changed", f"{path} modified {cur - stored:+.0f}s after ingest"
+        return "changed", (
+            f"{path} modified {cur - stored:+.0f}s after ingest "
+            f"(changed {_age(age)} after this episode)"
+        )
     if not ep.get("mtime_verifiable"):
         return "changed", (
-            f"{path} was written after this call, so the excerpt may predate "
-            "the current file"
+            f"{path} was written after this call (changed {_age(age)} after "
+            "this episode), so the excerpt may predate the current file"
         )
     return "unchanged", f"{path} unchanged since the call"
 
@@ -446,17 +464,38 @@ def ask(ledger_path, query, limit=5, since_days=None, tool=None, min_score=MIN_S
     rows = [r for r in rows if r.get("anchored") and r["score"] >= min_score]
     rows.sort(key=lambda r: (r["score"], r["ts"]), reverse=True)
 
+    # Tie-break, equal score only: an episode whose cited file is still
+    # unchanged outranks one whose file has changed since the episode was
+    # recorded (non-file, missing and unknown keep the recency order they had).
+    # Bands are walked in score order and the freshness check runs only on rows
+    # in a tied band that is actually reached before `limit` is filled, and
+    # once per row; no extra stat is made for the label.
     picked, seen_primary = [], set()
-    for r in rows:
-        prim = r["matched"]
-        if prim in seen_primary:
-            continue
-        seen_primary.add(prim)
-        verdict, detail = freshness(r)
-        r["freshness"], r["freshness_detail"] = verdict, detail
-        picked.append(r)
-        if len(picked) >= limit:
-            break
+    i = 0
+    while i < len(rows) and len(picked) < limit:
+        s = rows[i]["score"]
+        j = i
+        while j < len(rows) and rows[j]["score"] == s:
+            j += 1
+        band, i = rows[i:j], j
+        memo = {}
+        if len(band) > 1:
+            for r in band:
+                memo[id(r)] = freshness(r)
+            ordered = ([r for r in band if memo[id(r)][0] == "unchanged"]
+                       + [r for r in band if memo[id(r)][0] != "unchanged"])
+        else:
+            ordered = band
+        for r in ordered:
+            prim = r["matched"]
+            if prim in seen_primary:
+                continue
+            seen_primary.add(prim)
+            verdict, detail = memo.get(id(r)) or freshness(r)
+            r["freshness"], r["freshness_detail"] = verdict, detail
+            picked.append(r)
+            if len(picked) >= limit:
+                break
 
     result = {
         "query": query,

@@ -640,5 +640,75 @@ class WordPassFts5(unittest.TestCase):
         self.assertTrue(ids)
 
 
+class FreshnessTieBreak(unittest.TestCase):
+    """Equal scores prefer the hit whose cited file is still unchanged.
+
+    Two file episodes tie on score. The newer one's file is edited after
+    ingest, so the recency order puts the changed episode first; the tie-break
+    must lift the unchanged episode above it without touching any score, and
+    the changed hit's label must say how long after the episode it changed.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        src = os.path.join(self.tmp, "state.db")
+        self.led = os.path.join(self.tmp, "ledger.db")
+        self.alpha = os.path.join(self.tmp, "alpha-note.md")
+        self.beta = os.path.join(self.tmp, "beta-note.md")
+        now = time.time()
+        for p in (self.alpha, self.beta):
+            with open(p, "w") as fh:
+                fh.write("ledger layout plan\n")
+            os.utime(p, (now - 1000, now - 1000))
+        make_transcript(src, [
+            call(1, "read_file", {"path": self.alpha}, now - 100),
+            result(2, '{"output": "alpha note ledger layout plan"}', now - 99),
+            call(3, "read_file", {"path": self.beta}, now - 200),
+            result(4, '{"output": "beta note ledger layout plan"}', now - 199),
+        ])
+        ingest.ingest(src, self.led, verbose=False)
+        self.alpha_key = ("file", artifact.norm_path(self.alpha))
+        self.beta_key = ("file", artifact.norm_path(self.beta))
+
+    def _q(self):
+        return "what did alpha-note.md and beta-note.md say about the ledger layout plan?"
+
+    def test_equal_score_prefers_unchanged_and_labels_the_age(self):
+        os.utime(self.alpha, (time.time() - 10, time.time() - 10))
+        res = ask.ask(self.led, self._q(), limit=5)
+        self.assertEqual(res["status"], "hits")
+        hits = res["hits"]
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(hits[0]["score"], hits[1]["score"])
+        # unchanged beta (older ts) outranks changed alpha (newer ts)
+        self.assertEqual(hits[0]["matched"], self.beta_key)
+        self.assertEqual(hits[0]["freshness"], "unchanged")
+        self.assertEqual(hits[1]["matched"], self.alpha_key)
+        self.assertEqual(hits[1]["freshness"], "changed")
+        self.assertRegex(
+            hits[1]["freshness_detail"],
+            r"changed \d+m \d\ds after this episode",
+        )
+        block = ask.render(res)
+        self.assertIn("changed", block)
+        self.assertIn("after this episode", block)
+
+    def test_equal_score_without_change_keeps_recency_order(self):
+        res = ask.ask(self.led, self._q(), limit=5)
+        hits = res["hits"]
+        self.assertEqual([h["matched"] for h in hits], [self.alpha_key, self.beta_key])
+        self.assertEqual([h["freshness"] for h in hits], ["unchanged", "unchanged"])
+
+    def test_both_changed_keeps_recency_order(self):
+        os.utime(self.alpha, (time.time() - 10, time.time() - 10))
+        os.utime(self.beta, (time.time() - 20, time.time() - 20))
+        res = ask.ask(self.led, self._q(), limit=5)
+        hits = res["hits"]
+        self.assertEqual([h["matched"] for h in hits], [self.alpha_key, self.beta_key])
+        self.assertEqual([h["freshness"] for h in hits], ["changed", "changed"])
+        for h in hits:
+            self.assertIn("after this episode", h["freshness_detail"])
+
+
 if __name__ == "__main__":
     unittest.main()
